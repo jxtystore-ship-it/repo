@@ -1,0 +1,271 @@
+name: Build APK Flutter
+run-name: Build ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag release yang berisi zip project (diisi bot)"
+        required: true
+      build_type:
+        description: "release / debug"
+        default: "release"
+      zip_url:
+        description: "Link zip (opsional, info saja)"
+        default: ""
+      flutter_version:
+        description: "Paksa versi Flutter, contoh 3.16.x atau 2.10.5 (kosong = otomatis)"
+        default: ""
+      channel:
+        description: "stable / beta / master"
+        default: "stable"
+      java_version:
+        description: "Paksa Java: 8 / 11 / 17 / 21 (kosong = otomatis)"
+        default: ""
+      build_args:
+        description: "Argumen tambahan flutter build (opsional)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 85
+    env:
+      TAG: ${{ inputs.tag }}
+      BUILD_ARGS: ${{ inputs.build_args }}
+    steps:
+      - name: Ambil project dari release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dl src
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir dl
+          unzip -q -o dl/*.zip -d src || [ $? -le 1 ]
+          PUB=$(find src -name pubspec.yaml -not -path '*/.*' -not -path '*/node_modules/*' -printf '%d %p\n' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -z "$PUB" ]; then
+            echo "::error::pubspec.yaml tidak ditemukan di dalam zip. Pastikan yang dikirim project Flutter."
+            exit 1
+          fi
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/$(dirname "$PUB")" >> "$GITHUB_ENV"
+
+      - name: Deteksi versi Flutter dan Java
+        id: detect
+        env:
+          IN_FLUTTER: ${{ inputs.flutter_version }}
+          IN_JAVA: ${{ inputs.java_version }}
+          IN_TYPE: ${{ inputs.build_type }}
+        run: |
+          python3 - <<'PY'
+          import os, re, json
+
+          root = os.environ["PROJECT_DIR"]
+          force_flutter = os.environ.get("IN_FLUTTER", "").strip()
+          force_java = os.environ.get("IN_JAVA", "").strip()
+          build_type = "debug" if os.environ.get("IN_TYPE", "").strip() == "debug" else "release"
+
+          def read(rel):
+              try:
+                  with open(os.path.join(root, rel), encoding="utf-8", errors="ignore") as f:
+                      return f.read()
+              except Exception:
+                  return ""
+
+          # Dart minor -> Flutter (stable terakhir di era itu). "" = stable terbaru.
+          DART3 = {0: "3.10.x", 1: "3.13.x", 2: "3.16.x", 3: "3.19.x", 4: "3.22.x",
+                   5: "3.24.x", 6: "3.27.x", 7: "3.29.x", 8: "3.32.x"}
+          DART2 = {12: "2.0.x", 13: "2.2.x", 14: "2.5.x", 15: "2.8.x", 16: "2.10.x",
+                   17: "3.0.x", 18: "3.3.x", 19: "3.7.x"}
+
+          def tup(v):
+              m = re.match(r"(\d+)\.(\d+)", v or "")
+              return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+          def dart_to_flutter(major, minor):
+              if major == 2:
+                  return "1.22.x" if minor < 12 else DART2.get(minor, "3.7.x")
+              if major == 3:
+                  return DART3.get(minor, "")
+              return ""
+
+          def lower_bound(constraint):
+              m = re.search(r"(?:>=?|\^)\s*(\d+)\.(\d+)", constraint or "")
+              return (int(m.group(1)), int(m.group(2))) if m else None
+
+          def sdk_constraint(text, name):
+              # ambil "dart:" / "flutter:" di blok environment: (yaml) atau sdks: (lock)
+              block = re.search(r"^(?:environment|sdks):\s*\n((?:[ \t]+.*\n?|[ \t]*\n)+)", text, re.M)
+              if not block:
+                  return ""
+              m = re.search(r"^\s*" + name + r":\s*['\"]?([^'\"\n#]+)", block.group(1), re.M)
+              if m:
+                  return m.group(1)
+              if name == "dart":
+                  m = re.search(r"^\s*sdk:\s*['\"]?([^'\"\n#]+)", block.group(1), re.M)
+                  return m.group(1) if m else ""
+              return ""
+
+          # 1) FVM
+          fvm = ""
+          for p in (".fvmrc", ".fvm/fvm_config.json"):
+              raw = read(p)
+              if raw:
+                  try:
+                      d = json.loads(raw)
+                      fvm = str(d.get("flutter") or d.get("flutterSdkVersion") or "")
+                  except Exception:
+                      pass
+              if fvm:
+                  break
+          fvm_m = re.match(r"(\d+\.\d+(?:\.\d+)?)", fvm)
+          fvm_latest = fvm.strip().lower() in ("stable", "beta", "master", "main")
+
+          # 2) pubspec.yaml + pubspec.lock
+          best = (0, 0)
+          dart_best = None
+          for txt in (read("pubspec.yaml"), read("pubspec.lock")):
+              dlb = lower_bound(sdk_constraint(txt, "dart"))
+              if dlb and (dart_best is None or dlb > dart_best):
+                  dart_best = dlb
+              flb = lower_bound(sdk_constraint(txt, "flutter"))
+              if flb and flb > best:
+                  best = flb
+          if dart_best:
+              mapped = dart_to_flutter(*dart_best)
+              if mapped == "":
+                  best = (99, 0)  # butuh Flutter paling baru
+              elif tup(mapped) > best:
+                  best = tup(mapped)
+
+          if force_flutter:
+              flutter1, flutter2, has2 = force_flutter, "", False
+          elif fvm_latest:
+              flutter1, flutter2, has2 = "", "", False
+          elif fvm_m:
+              ver = fvm_m.group(1)
+              flutter1 = ver if ver.count(".") == 2 else ver + ".x"
+              flutter2, has2 = "", False
+          elif best == (99, 0) or best == (0, 0):
+              flutter1, flutter2, has2 = "", "", False
+          else:
+              # nama versi Flutter 2.x / 3.x sesuai hasil mapping
+              flutter1 = None
+              for cand in list(DART2.values()) + list(DART3.values()) + ["1.22.x"]:
+                  if tup(cand) == best:
+                      flutter1 = cand
+                      break
+              if flutter1 is None:
+                  flutter1 = "%d.%d.x" % best
+              # cadangan: Flutter paling baru yang masih cocok dengan era Dart-nya
+              if dart_best and dart_best[0] == 2:
+                  flutter2 = "3.7.x"
+              else:
+                  flutter2 = ""
+              has2 = flutter2 != flutter1 and flutter1 != "1.22.x"
+
+          # 3) Java dari versi Gradle wrapper
+          if force_java:
+              java1 = force_java
+          else:
+              java1 = "17"
+              g = re.search(r"gradle-(\d+)\.(\d+)", read("android/gradle/wrapper/gradle-wrapper.properties"))
+              if g:
+                  gm, gn = int(g.group(1)), int(g.group(2))
+                  if gm <= 5:
+                      java1 = "8"
+                  elif gm == 6 or (gm == 7 and gn < 3):
+                      java1 = "11"
+                  elif gm >= 9:
+                      java1 = "21"
+                  else:
+                      java1 = "17"
+          java2 = force_java or "17"
+
+          out = {
+              "flutter1": flutter1, "java1": java1,
+              "flutter2": flutter2, "java2": java2,
+              "has2": "true" if has2 else "false",
+              "build_type": build_type,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for k, v in out.items():
+                  f.write("%s=%s\n" % (k, v))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("Percobaan 1: Flutter `%s` + Java `%s`\n\n" % (flutter1 or "stable terbaru", java1))
+              if has2:
+                  f.write("Cadangan: Flutter `%s` + Java `%s`\n" % (flutter2 or "stable terbaru", java2))
+          print(out)
+          PY
+
+      - name: Siapkan skrip build
+        run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'EOS'
+          set -e
+          cd "$PROJECT_DIR"
+          flutter --version
+          if [ ! -d android ]; then
+            flutter create --platforms=android . || flutter create .
+          fi
+          flutter pub get || flutter pub upgrade
+          flutter build apk --${BUILD_TYPE} ${BUILD_ARGS}
+          EOS
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      - name: Java (percobaan 1)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.detect.outputs.java1 }}
+
+      - name: Flutter (percobaan 1)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ inputs.channel }}
+          flutter-version: ${{ steps.detect.outputs.flutter1 }}
+          cache: true
+
+      - name: Build (percobaan 1)
+        id: b1
+        continue-on-error: true
+        env:
+          BUILD_TYPE: ${{ steps.detect.outputs.build_type }}
+        run: bash "$RUNNER_TEMP/build.sh"
+
+      - name: Java (cadangan)
+        if: steps.b1.outcome == 'failure' && steps.detect.outputs.has2 == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.detect.outputs.java2 }}
+
+      - name: Flutter (cadangan)
+        if: steps.b1.outcome == 'failure' && steps.detect.outputs.has2 == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ inputs.channel }}
+          flutter-version: ${{ steps.detect.outputs.flutter2 }}
+          cache: true
+
+      - name: Build (cadangan)
+        if: steps.b1.outcome == 'failure' && steps.detect.outputs.has2 == 'true'
+        env:
+          BUILD_TYPE: ${{ steps.detect.outputs.build_type }}
+        run: bash "$RUNNER_TEMP/build.sh"
+
+      - name: Gagal di percobaan 1 dan tidak ada cadangan
+        if: steps.b1.outcome == 'failure' && steps.detect.outputs.has2 != 'true'
+        run: |
+          echo "::error::Build gagal. Lihat log step 'Build (percobaan 1)'."
+          exit 1
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-hasil
+          path: |
+            ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
+            ${{ env.PROJECT_DIR }}/build/app/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 1
