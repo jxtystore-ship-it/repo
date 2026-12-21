@@ -1,0 +1,1571 @@
+name: Build APK Flutter
+run-name: Build ${{ inputs.tag }} (${{ inputs.build_type }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag GitHub Release yang berisi ZIP project Flutter (diisi bot)"
+        required: true
+        type: string
+      build_type:
+        description: "Jenis build"
+        required: true
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+      zip_url:
+        description: "URL ZIP (opsional, informasi saja)"
+        required: false
+        type: string
+        default: ""
+      flutter_version:
+        description: "Paksa versi Flutter (kosong = pilih otomatis dari constraint, Gradle, AGP, Kotlin, dan dependency). Versi yang dipaksa tetap diselaraskan toolchain-nya, lalu ada cadangan."
+        required: false
+        type: string
+        default: ""
+      channel:
+        description: "Channel Flutter"
+        required: false
+        type: choice
+        options:
+          - stable
+          - beta
+          - master
+        default: stable
+      java_version:
+        description: "Paksa Java: 8 / 11 / 17 / 21 (kosong = ikut Gradle/Flutter)"
+        required: false
+        type: string
+        default: ""
+      build_args:
+        description: "Argumen tambahan flutter build, opsional"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  CI: true
+  PUB_ENVIRONMENT: bot-build-ci
+
+jobs:
+  build:
+    name: Build APK (${{ inputs.build_type }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      TAG: ${{ inputs.tag }}
+      BUILD_TYPE: ${{ inputs.build_type }}
+      BUILD_ARGS: ${{ inputs.build_args }}
+      FLUTTER_CHANNEL: ${{ inputs.channel }}
+
+    steps:
+      - name: Siapkan skrip build
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/flutter_ci.py" << 'FLUTTER_CI_PY'
+          #!/usr/bin/env python3
+          """CI Flutter APK: pilih SDK yang cocok, selaraskan Gradle/AGP/Kotlin, cadangan otomatis.
+
+          Ambang error/warn di LINES disalin dari DependencyVersionChecker resmi Flutter
+          (3.50.3, 3.47.0, 3.44.0, 3.41.0, 3.38.5, 3.35.0, 3.32.8, 3.27.0, 3.24.0, 3.22.0).
+          Setelah Flutter terpasang, angka di SDK yang benar-benar terunduh menimpa tabel ini.
+          """
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          # minor, dart, error_gradle, error_agp, error_kgp, warn_gradle, warn_agp, warn_kgp,
+          # max_agp_major (exclusive, None = tidak dicek), error_java, error_minsdk
+          LINES = [
+              ((3, 50), (3, 14), (9, 3, 1), (9, 1, 1), (2, 4, 10), (9, 5, 0), (9, 3, 1), (2, 4, 20), 10, 17, 23),
+              ((3, 47), (3, 13), (8, 14, 0), (8, 11, 1), (2, 2, 20), (9, 1, 0), (9, 0, 1), (2, 3, 20), 10, 17, 23),
+              ((3, 44), (3, 12), (8, 7, 0), (8, 6, 0), (2, 0, 0), (8, 14, 0), (8, 11, 1), (2, 2, 20), 10, 17, 23),
+              ((3, 41), (3, 11), (8, 3, 0), (8, 1, 1), (1, 8, 10), (8, 7, 0), (8, 6, 0), (2, 1, 0), 9, 17, 23),
+              ((3, 38), (3, 10), (8, 3, 0), (8, 1, 1), (1, 8, 10), (8, 7, 0), (8, 6, 0), (2, 1, 0), 9, 17, 23),
+              ((3, 35), (3, 9), (8, 3, 0), (8, 1, 1), (1, 8, 10), (8, 7, 0), (8, 6, 0), (2, 1, 0), 9, 17, 23),
+              ((3, 32), (3, 8), (7, 0, 2), (7, 0, 0), (1, 7, 0), (7, 4, 2), (8, 3, 0), (1, 8, 10), 9, 11, 1),
+              ((3, 29), (3, 7), (7, 0, 2), (7, 0, 0), (1, 7, 0), (7, 4, 2), (8, 1, 0), (1, 8, 0), 9, 11, 1),
+              ((3, 27), (3, 6), (7, 0, 2), (7, 0, 0), (1, 7, 0), (7, 1, 0), (7, 0, 1), (1, 7, 10), 9, 11, 1),
+              ((3, 24), (3, 5), (7, 0, 2), (7, 0, 0), (1, 7, 0), (7, 1, 0), (7, 0, 1), (1, 7, 10), 8, 11, 1),
+              ((3, 22), (3, 4), (0, 0, 0), (0, 0, 0), (0, 0, 0), (7, 0, 2), (7, 0, 0), (1, 5, 0), 8, 11, 1),
+              ((3, 19), (3, 3), (0, 0, 0), (0, 0, 0), (0, 0, 0), (7, 0, 2), (7, 0, 0), (1, 5, 0), 8, 11, 1),
+              ((3, 16), (3, 2), (0, 0, 0), (0, 0, 0), (0, 0, 0), (7, 0, 0), (7, 0, 0), (1, 5, 0), 8, 11, 1),
+              ((3, 13), (3, 1), (0, 0, 0), (0, 0, 0), (0, 0, 0), (7, 0, 0), (7, 0, 0), (1, 5, 0), 8, 11, 1),
+              ((3, 10), (3, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), (7, 0, 0), (7, 0, 0), (1, 5, 0), 8, 11, 1),
+              ((3, 7), (2, 19), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 7, 0), (7, 0, 0), (1, 5, 0), 8, 11, 1),
+              ((3, 3), (2, 18), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 7, 0), (7, 0, 0), (1, 5, 0), 8, 11, 1),
+              ((3, 0), (2, 17), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 7, 0), (4, 1, 0), (1, 5, 0), 8, 11, 1),
+              ((2, 10), (2, 16), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 7, 0), (4, 1, 0), (1, 5, 0), 8, 8, 1),
+              ((2, 8), (2, 15), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 7, 0), (4, 1, 0), (1, 5, 0), 8, 8, 1),
+              ((2, 5), (2, 14), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 7, 0), (4, 1, 0), (1, 3, 0), 8, 8, 1),
+              ((2, 2), (2, 13), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 5, 0), (4, 1, 0), (1, 3, 0), 8, 8, 1),
+              ((2, 0), (2, 12), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 5, 0), (4, 1, 0), (1, 3, 0), 8, 8, 1),
+              ((1, 22), (2, 10), (0, 0, 0), (0, 0, 0), (0, 0, 0), (6, 7, 0), (4, 1, 0), (1, 3, 0), 5, 8, 1),
+          ]
+
+          # AGP minor -> Gradle minimum (tabel kompatibilitas Android Gradle Plugin).
+          AGP_GRADLE = [
+              ((9, 3), (9, 5, 0)),
+              ((9, 1), (9, 3, 1)),
+              ((9, 0), (9, 1, 0)),
+              ((8, 13), (8, 13, 0)),
+              ((8, 12), (8, 13, 0)),
+              ((8, 11), (8, 13, 0)),
+              ((8, 10), (8, 11, 1)),
+              ((8, 9), (8, 11, 1)),
+              ((8, 8), (8, 10, 2)),
+              ((8, 7), (8, 9, 0)),
+              ((8, 6), (8, 7, 0)),
+              ((8, 5), (8, 7, 0)),
+              ((8, 4), (8, 6, 0)),
+              ((8, 3), (8, 4, 0)),
+              ((8, 2), (8, 2, 0)),
+              ((8, 1), (8, 0, 0)),
+              ((8, 0), (8, 0, 0)),
+              ((7, 4), (7, 5, 0)),
+              ((7, 3), (7, 4, 0)),
+              ((7, 2), (7, 3, 3)),
+              ((7, 1), (7, 2, 0)),
+              ((7, 0), (7, 0, 2)),
+              ((4, 2), (6, 7, 1)),
+              ((4, 1), (6, 5, 0)),
+              ((4, 0), (6, 1, 1)),
+          ]
+
+          TOOLCHAIN_RE = re.compile(
+              r"minimum supported|not yet supported|requires Java|requires JDK|"
+              r"Unsupported class file|IconData|namespace|minSdk|Android Gradle Plugin|"
+              r"Gradle version|Kotlin|version solving failed|current Dart SDK|requires SDK version|"
+              r"NoSuchMethodError|builtInKotlin|already on the classpath|NDK|license|compileSdk|"
+              r"cmake|JavaVersion|jvm target|sourceCompatibility|desugaring|core library desugaring|"
+              r"android-skip-build-dependency-validation|Failed to apply plugin|"
+              r"Execution failed for task|Could not resolve|BUILD FAILED",
+              re.I,
+          )
+          DART_CODE_RE = re.compile(
+              r"Error: (The method|The getter|The setter|Undefined name|Member not found)|"
+              r"lib/.+\.dart:\d+:\d+: Error:",
+              re.I,
+          )
+          CHECKER_REL = [
+              "packages/flutter_tools/gradle/src/main/kotlin/DependencyVersionChecker.kt",
+              "packages/flutter_tools/gradle/src/main/kotlin/dependency_version_checker.gradle.kts",
+              "packages/flutter_tools/gradle/src/main/groovy/dependency_version_checker.gradle",
+          ]
+
+
+          def version_tuple(value):
+              nums = [int(x) for x in re.findall(r"\d+", value or "")][:3]
+              if not nums:
+                  return None
+              return tuple(nums + [0] * (3 - len(nums)))
+
+
+          def fmt(value):
+              if not value:
+                  return ""
+              return ".".join(str(int(x)) for x in value)
+
+
+          def version_ge(left, right):
+              if left is None or right is None:
+                  return False
+              return left >= right
+
+
+          def agp_min_gradle(agp):
+              if not agp:
+                  return (0, 0, 0)
+              key = (agp[0], agp[1])
+              for floor, gradle in AGP_GRADLE:
+                  if key >= floor:
+                      return gradle
+              return (6, 7, 1)
+
+
+          def java_for_gradle(gradle, floor):
+              major = floor or 17
+              if gradle is None:
+                  return max(major, 17) if major >= 17 else major
+              if gradle >= (9, 0, 0) or gradle >= (8, 0, 0):
+                  return max(major, 17)
+              if gradle >= (7, 3, 0):
+                  return 17 if major >= 17 else max(major, 11)
+              if gradle >= (5, 0, 0):
+                  return 11 if major <= 11 else 11
+              return 8
+
+
+          def line_by_minor(minor):
+              for line in LINES:
+                  if line[0] == minor:
+                      return line
+              lower = [line for line in LINES if line[0] <= minor]
+              return lower[0] if lower else LINES[-1]
+
+
+          def line_for_version(text):
+              parsed = version_tuple(text)
+              if not parsed:
+                  return None
+              return line_by_minor((parsed[0], parsed[1]))
+
+
+          def read_text(path):
+              try:
+                  return Path(path).read_text(encoding="utf-8", errors="ignore")
+              except OSError:
+                  return ""
+
+
+          def sdk_constraints(text, key):
+              active = False
+              for line in (text or "").splitlines():
+                  if re.match(r"^(environment|sdks):\s*$", line):
+                      active = True
+                      continue
+                  if active and line and not line[0].isspace() and not line.lstrip().startswith("#"):
+                      active = False
+                  if not active:
+                      continue
+                  match = re.match(r"^\s+" + re.escape(key) + r":\s*[\"']?([^\"'#]+)", line)
+                  if match:
+                      return match.group(1).strip()
+              return ""
+
+
+          def min_version(constraint):
+              match = re.search(r"(?:>=|>|\^|~>)\s*(\d+)\.(\d+)", constraint or "")
+              return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+          def max_version(constraint):
+              match = re.search(r"<\s*(\d+)\.(\d+)", constraint or "")
+              if match:
+                  return (int(match.group(1)), int(match.group(2)))
+              match = re.search(r"\^\s*(\d+)\.(\d+)", constraint or "")
+              if not match:
+                  return None
+              major, minor = int(match.group(1)), int(match.group(2))
+              return (major + 1, 0) if major > 0 else (0, minor + 1)
+
+
+          def locked_package_version(lock_text, package):
+              lines = (lock_text or "").splitlines()
+              for index, line in enumerate(lines):
+                  if re.match(r"^\s{2}" + re.escape(package) + r":\s*$", line):
+                      for child in lines[index + 1 :]:
+                          if re.match(r"^\s{2}[^\s#][^:]*:\s*$", child):
+                              break
+                          match = re.match(r"^\s{4}version:\s*[\"']?([^\"'#]+)", child)
+                          if match:
+                              return match.group(1).strip()
+              return ""
+
+
+          def declared_package_constraint(pubspec_text, package):
+              match = re.search(
+                  r"^\s{2}" + re.escape(package) + r":\s*[\"']?([^\s#\"']+)",
+                  pubspec_text or "",
+                  re.M,
+              )
+              return match.group(1).strip() if match else ""
+
+
+          def find_project_files(root):
+              root = Path(root)
+              gradle = ""
+              wrapper = root / "android/gradle/wrapper/gradle-wrapper.properties"
+              if not wrapper.is_file():
+                  for path in root.glob("**/gradle-wrapper.properties"):
+                      if any(part in {".git", "build", ".gradle"} for part in path.parts):
+                          continue
+                      wrapper = path
+                      break
+              text = read_text(wrapper)
+              match = re.search(r"gradle-(\d+\.\d+(?:\.\d+)?)", text)
+              gradle = version_tuple(match.group(1)) if match else None
+
+              agp_values = []
+              kotlin_values = []
+              gradle_files = []
+              for path in list(root.glob("android/**/*")) + list(root.glob("gradle/**/*")):
+                  if not path.is_file():
+                      continue
+                  if path.suffix.lower() not in {".gradle", ".kts", ".toml", ".properties"} and path.name not in {
+                      "build.gradle",
+                      "settings.gradle",
+                      "libs.versions.toml",
+                  }:
+                      continue
+                  if path.stat().st_size > 1_500_000:
+                      continue
+                  gradle_files.append(path)
+                  blob = read_text(path)
+                  for pattern in (
+                      r"com\.android\.(?:application|library)[\"']?[^\"'\n]{0,40}?version\s+[\"'](\d+\.\d+(?:\.\d+)?)",
+                      r"com\.android\.tools\.build:gradle:(\d+\.\d+(?:\.\d+)?)",
+                      r"(?m)^\s*agp\s*=\s*[\"'](\d+\.\d+(?:\.\d+)?)[\"']",
+                      r"(?m)^\s*androidGradlePlugin\s*=\s*[\"'](\d+\.\d+(?:\.\d+)?)[\"']",
+                  ):
+                      for found in re.finditer(pattern, blob):
+                          parsed = version_tuple(found.group(1))
+                          if parsed:
+                              agp_values.append(parsed)
+                  for pattern in (
+                      r"org\.jetbrains\.kotlin\.(?:android|jvm)[\"']?[^\"'\n]{0,40}?version\s+[\"'](\d+\.\d+(?:\.\d+)?)",
+                      r"kotlin-gradle-plugin:(\d+\.\d+(?:\.\d+)?)",
+                      r"(?m)^\s*(?:kotlin|kgp|kotlin_version|ext\.kotlin_version)\s*=\s*[\"'](\d+\.\d+(?:\.\d+)?)[\"']",
+                  ):
+                      for found in re.finditer(pattern, blob):
+                          parsed = version_tuple(found.group(1))
+                          if parsed:
+                              kotlin_values.append(parsed)
+              agp = max(agp_values) if agp_values else None
+              kotlin = max(kotlin_values) if kotlin_values else None
+              return {"gradle": gradle, "agp": agp, "kotlin": kotlin, "wrapper": str(wrapper) if wrapper.is_file() else ""}
+
+
+          def constraint_ok(line, dart_min, dart_max, flutter_min, flutter_max, legacy_fa):
+              dart = line[1]
+              minor = line[0]
+              if dart_min and dart < dart_min:
+                  return False
+              if dart_max and dart >= dart_max:
+                  return False
+              if flutter_min and minor < flutter_min:
+                  return False
+              if flutter_max and minor >= flutter_max:
+                  return False
+              if legacy_fa and minor >= (3, 44):
+                  return False
+              return True
+
+
+          def agp_in_range(line, agp):
+              if not agp:
+                  return True
+              if agp < line[3]:
+                  return False
+              if line[8] and agp[0] >= line[8]:
+                  return False
+              return True
+
+
+          def native_ok(line, project):
+              gradle, agp, kotlin = project.get("gradle"), project.get("agp"), project.get("kotlin")
+              # Gradle tidak kebaca: jangan anggap Flutter 3.47+ (minta Gradle 8.14+) otomatis cocok.
+              # Itu pola gagal di log: Flutter 3.50 dipasang di project Gradle 8.12.
+              if not gradle and line[2] >= (8, 14, 0):
+                  return False
+              if gradle and gradle < line[2]:
+                  return False
+              if not agp_in_range(line, agp):
+                  return False
+              if kotlin and kotlin < line[4]:
+                  return False
+              if agp and gradle and gradle < agp_min_gradle(agp):
+                  return False
+              return True
+
+
+          def align_gradle_target(line, project):
+              """Naikkan wrapper di major yang sama supaya AGP yang sudah ada bisa jalan."""
+              gradle, agp = project.get("gradle"), project.get("agp")
+              if not gradle:
+                  return None
+              if not agp_in_range(line, agp):
+                  return None
+              if project.get("kotlin") and project["kotlin"] < line[4] and project["kotlin"][0] > line[4][0]:
+                  return None
+              need = line[2]
+              if agp:
+                  need = max(need, agp_min_gradle(agp))
+              warn = line[5]
+              if warn >= need and warn[0] == gradle[0]:
+                  target = warn
+              else:
+                  target = need
+              if target <= gradle and (not project.get("kotlin") or project["kotlin"] >= line[4]):
+                  return None
+              if target[0] != gradle[0]:
+                  return None
+              return target
+
+
+          def patch_targets(line, project):
+              agp = project.get("agp")
+              target_agp = line[6] or line[3]
+              if agp and agp >= line[3] and (not line[8] or agp[0] < line[8]) and agp >= target_agp:
+                  target_agp = agp
+              if line[8] and target_agp and target_agp[0] >= line[8]:
+                  target_agp = line[6]
+              target_gradle = max(line[5], agp_min_gradle(target_agp) if target_agp else line[5])
+              if project.get("gradle") and project["gradle"] > target_gradle and (not line[8] or not agp or agp[0] < line[8]):
+                  # Gradle project sudah lebih baru dan masih satu rentang yang AGP tujuan terima.
+                  if project["gradle"] >= agp_min_gradle(target_agp):
+                      target_gradle = project["gradle"]
+              kotlin = project.get("kotlin")
+              target_kotlin = line[7] or line[4]
+              if kotlin and kotlin >= line[4] and kotlin >= target_kotlin:
+                  target_kotlin = kotlin
+              return target_gradle, target_agp, target_kotlin
+
+
+          def make_attempt(line, version, mode, project, skip=False):
+              gradle_target = agp_target = kotlin_target = None
+              if mode == "align":
+                  gradle_target = align_gradle_target(line, project)
+                  if project.get("kotlin") and project["kotlin"] < line[4]:
+                      kotlin_target = line[7] or line[4]
+              elif mode == "patch":
+                  gradle_target, agp_target, kotlin_target = patch_targets(line, project)
+              effective = gradle_target or project.get("gradle") or line[5]
+              java = java_for_gradle(effective, line[9])
+              if mode == "patch" and line[9] >= 17:
+                  java = max(java, line[9])
+              return {
+                  "version": version,
+                  "mode": mode,
+                  "skip": bool(skip),
+                  "java": str(java),
+                  "minor": list(line[0]),
+                  "gradle": fmt(gradle_target) if gradle_target else "",
+                  "agp": fmt(agp_target) if agp_target else "",
+                  "kotlin": fmt(kotlin_target) if kotlin_target else "",
+                  "minsdk": line[10] if mode == "patch" else 0,
+                  "reason": "",
+              }
+
+
+          def dedupe_add(attempts, attempt):
+              if attempt is None:
+                  return
+              key = (attempt["version"], attempt["mode"], attempt["skip"], attempt.get("gradle"), attempt.get("agp"))
+              if any(
+                  (item["version"], item["mode"], item["skip"], item.get("gradle"), item.get("agp")) == key
+                  for item in attempts
+              ):
+                  return
+              if len(attempts) >= 4:
+                  return
+              attempts.append(attempt)
+
+
+          def fetch_releases(channel):
+              url = "https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json"
+              try:
+                  with urllib.request.urlopen(url, timeout=60) as response:
+                      data = json.load(response)
+                  releases = data.get("releases") or []
+                  print(f"Daftar rilis Flutter terbaca: {len(releases)} entri ({channel}).")
+                  return releases
+              except Exception as exc:
+                  print(f"::warning::Gagal membaca daftar rilis Flutter ({exc}). Versi .x akan dipakai.")
+                  return []
+
+
+          def resolve_version(releases, minor, channel, forced_exact=None):
+              if forced_exact and version_tuple(forced_exact) and version_tuple(forced_exact)[:2] == minor:
+                  if forced_exact.count(".") >= 2 and not forced_exact.endswith(".x"):
+                      return forced_exact
+              best = None
+              best_tuple = None
+              for release in releases or []:
+                  if (release.get("channel") or "") != channel:
+                      continue
+                  version = release.get("version") or ""
+                  if channel == "stable" and "-" in version:
+                      continue
+                  parsed = version_tuple(version)
+                  if not parsed or (parsed[0], parsed[1]) != minor:
+                      continue
+                  if best_tuple is None or parsed > best_tuple:
+                      best_tuple = parsed
+                      best = version
+              return best or f"{minor[0]}.{minor[1]}.x"
+
+
+          def plan_attempts(project, dart_min, dart_max, flutter_min, flutter_max, legacy_fa, forced, releases, channel):
+              eligible = [
+                  line
+                  for line in LINES
+                  if constraint_ok(line, dart_min, dart_max, flutter_min, flutter_max, legacy_fa)
+              ]
+              attempts = []
+
+              def add_line(line, mode, skip=False, reason=""):
+                  version = resolve_version(releases, line[0], channel)
+                  item = make_attempt(line, version, mode, project, skip)
+                  item["reason"] = reason
+                  dedupe_add(attempts, item)
+
+              if forced:
+                  parsed = version_tuple(forced)
+                  if not parsed:
+                      raise SystemExit(f"Versi Flutter paksa tidak valid: {forced}")
+                  line = line_for_version(forced)
+                  if not constraint_ok(line, dart_min, dart_max, flutter_min, flutter_max, legacy_fa):
+                      print(
+                          f"::warning::Flutter {forced} bentrok dengan constraint atau dependency project. "
+                          "Tetap dicoba lebih dulu, lalu ada cadangan."
+                      )
+                  version = forced if forced.count(".") >= 2 and not forced.endswith(".x") else resolve_version(
+                      releases, (parsed[0], parsed[1]), channel, forced
+                  )
+                  # Kalau versi paksa tidak punya baris sendiri, pakai ambang baris terdekat
+                  # tetapi tetap memasang nomor versi yang diminta.
+                  use_line = line if line[0] == (parsed[0], parsed[1]) else line
+                  mode = "native" if native_ok(use_line, project) and not legacy_fa else "patch"
+                  if mode == "native" and align_gradle_target(use_line, project):
+                      mode = "align"
+                  item = make_attempt(use_line, version, mode, project, False)
+                  item["version"] = version
+                  item["reason"] = (
+                      "versi yang diminta, toolchain diselaraskan dulu"
+                      if item["mode"] != "native"
+                      else "versi yang diminta, toolchain project sudah masuk ambang"
+                  )
+                  dedupe_add(attempts, item)
+                  skip_try = make_attempt(use_line, version, "patch", project, True)
+                  skip_try["version"] = version
+                  skip_try["reason"] = "cadangan versi yang sama + lewati validasi dependency Android"
+                  dedupe_add(attempts, skip_try)
+
+              ranked = []
+              for line in eligible:
+                  if native_ok(line, project):
+                      ranked.append((0, line, "native"))
+                  elif align_gradle_target(line, project):
+                      ranked.append((1, line, "align"))
+              for line in eligible:
+                  ranked.append((2, line, "patch"))
+
+              if not forced:
+                  # native (0) lebih didahulukan daripada sekadar menaikkan wrapper (1).
+                  # Di dalam prioritas yang sama, urutan eligible tetap dari yang paling baru.
+                  soft = [row for row in ranked if row[0] < 2]
+                  soft.sort(key=lambda row: row[0])
+                  if soft:
+                      _, line, mode = soft[0]
+                      add_line(
+                          line,
+                          mode,
+                          False,
+                          "cocok dengan toolchain project, file Gradle tidak diubah"
+                          if mode == "native"
+                          else "Gradle wrapper dinaikkan di major yang sama",
+                      )
+                  elif eligible:
+                      add_line(eligible[0], "patch", False, "tidak ada Flutter yang muat tanpa menaikkan AGP; toolchain diselaraskan")
+                  first_minor = tuple(attempts[0]["minor"]) if attempts else None
+                  newer_align = [
+                      row for row in soft
+                      if row[2] == "align" and first_minor and row[1][0] > first_minor
+                  ]
+                  if newer_align:
+                      _, line, mode = newer_align[0]
+                      add_line(line, mode, False, "cadangan Flutter lebih baru; Gradle wrapper naik di major yang sama")
+                  else:
+                      used = {tuple(item["minor"]) for item in attempts}
+                      for _, line, mode in soft[1:]:
+                          if line[0] in used:
+                              continue
+                          add_line(line, mode, False, "cadangan Flutter lain yang masih dekat dengan toolchain project")
+                          break
+                  if eligible:
+                      add_line(eligible[0], "patch", False, "cadangan Flutter terbaru + naikkan Gradle/AGP/Kotlin ke ambangnya")
+                  if eligible:
+                      add_line(
+                          eligible[0],
+                          "patch",
+                          True,
+                          "cadangan terakhir: patch toolchain + --android-skip-build-dependency-validation",
+                      )
+                  for _, line, mode in ranked:
+                      add_line(line, mode, False, "cadangan tambahan")
+              else:
+                  used = {tuple(item["minor"]) for item in attempts}
+                  for _, line, mode in ranked:
+                      if line[0] in used and mode == "patch":
+                          continue
+                      add_line(line, mode, False, "cadangan di luar versi yang diminta")
+              if not attempts:
+                  raise SystemExit(
+                      "Tidak ada kombinasi Flutter yang mungkin untuk constraint project ini. "
+                      f"Dart min/max={dart_min}/{dart_max}, Flutter min/max={flutter_min}/{flutter_max}, "
+                      f"font_awesome legacy={legacy_fa}."
+                  )
+              return attempts[:4]
+
+
+          def detect_font_awesome(pubspec, lockfile):
+              effective = locked_package_version(lockfile, "font_awesome_flutter") or declared_package_constraint(
+                  pubspec, "font_awesome_flutter"
+              )
+              match = re.search(r"(\d+)\.(\d+)", effective or "")
+              major = int(match.group(1)) if match else None
+              return effective, major is not None and major < 11
+
+
+          def fvm_version(root):
+              root = Path(root)
+              for rel in (".fvmrc", ".fvm/fvm_config.json"):
+                  raw = read_text(root / rel).strip()
+                  if not raw:
+                      continue
+                  try:
+                      data = json.loads(raw)
+                  except Exception:
+                      data = raw.strip().strip("\"'")
+                  if isinstance(data, dict):
+                      value = str(data.get("flutter") or data.get("flutterSdkVersion") or "").strip()
+                  else:
+                      value = str(data).strip()
+                  if re.match(r"^\d+\.\d+(?:\.\d+)?$", value):
+                      return value
+              return ""
+
+
+          def exact_pubspec_flutter(pubspec):
+              match = re.search(r"(?m)^\s*flutter:\s*[\"']?(\d+\.\d+\.\d+)[\"']?\s*$", pubspec or "")
+              return match.group(1) if match else ""
+
+
+          def cmd_plan(root):
+              root = Path(root)
+              pubspec = read_text(root / "pubspec.yaml")
+              lockfile = read_text(root / "pubspec.lock")
+              project = find_project_files(root)
+              dart_constraint = sdk_constraints(pubspec, "sdk") or sdk_constraints(lockfile, "dart")
+              flutter_constraint = sdk_constraints(pubspec, "flutter")
+              fa_effective, legacy_fa = detect_font_awesome(pubspec, lockfile)
+              force = os.environ.get("FORCE_FLUTTER", "").strip()
+              if not force:
+                  force = fvm_version(root) or (exact_pubspec_flutter(pubspec) if not flutter_constraint else "")
+              channel = os.environ.get("FLUTTER_CHANNEL", "stable").strip() or "stable"
+              releases = [] if os.environ.get("FLUTTER_CI_NO_NETWORK") == "1" else fetch_releases(channel)
+              if os.environ.get("FLUTTER_CI_RELEASES"):
+                  releases = json.loads(os.environ["FLUTTER_CI_RELEASES"])
+              attempts = plan_attempts(
+                  project,
+                  min_version(dart_constraint),
+                  max_version(dart_constraint),
+                  min_version(flutter_constraint),
+                  max_version(flutter_constraint),
+                  legacy_fa,
+                  force,
+                  releases,
+                  channel,
+              )
+              forced_java = os.environ.get("FORCE_JAVA", "").strip()
+              if forced_java:
+                  if forced_java not in {"8", "11", "17", "21"}:
+                      raise SystemExit(f"Java override tidak didukung: {forced_java}. Pilih 8, 11, 17, atau 21.")
+                  for item in attempts:
+                      item["java"] = forced_java
+              payload = {
+                  "gradle": fmt(project["gradle"]) or "tidak terdeteksi",
+                  "agp": fmt(project["agp"]) or "tidak terdeteksi",
+                  "kotlin": fmt(project["kotlin"]) or "tidak terdeteksi",
+                  "dart": dart_constraint or "tidak ditentukan",
+                  "flutter_constraint": flutter_constraint or "tidak ditentukan",
+                  "font_awesome": fa_effective or "tidak digunakan/tidak terdeteksi",
+                  "legacy_font_awesome": legacy_fa,
+                  "forced": force,
+                  "attempts": attempts,
+              }
+              out_path = Path(os.environ.get("ATTEMPTS_JSON", "/tmp/attempts.json"))
+              out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+              github_output = os.environ.get("GITHUB_OUTPUT")
+              if github_output:
+                  with open(github_output, "a", encoding="utf-8") as handle:
+                      for index in range(4):
+                          item = attempts[index] if index < len(attempts) else None
+                          n = index + 1
+                          handle.write(f"flutter{n}={(item or {}).get('version', '')}\n")
+                          handle.write(f"mode{n}={(item or {}).get('mode', '')}\n")
+                          handle.write(f"java{n}={(item or {}).get('java', '')}\n")
+                      handle.write(f"count={len(attempts)}\n")
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              lines = ["### Rencana build", ""]
+              lines.append(f"- Gradle project: `{payload['gradle']}`")
+              lines.append(f"- AGP project: `{payload['agp']}`")
+              lines.append(f"- Kotlin project: `{payload['kotlin']}`")
+              lines.append(f"- Dart: `{payload['dart']}`")
+              lines.append(f"- font_awesome_flutter: `{payload['font_awesome']}`")
+              if legacy_fa:
+                  lines.append("- Font Awesome < 11: Flutter 3.44+ dilewati (IconData jadi final).")
+              lines.append("")
+              for index, item in enumerate(attempts, 1):
+                  lines.append(
+                      f"- Percobaan {index}: Flutter `{item['version']}` mode `{item['mode']}`"
+                      + (" + skip-validation" if item["skip"] else "")
+                      + f" — {item['reason']}"
+                  )
+              text = "\n".join(lines) + "\n"
+              print(text)
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as handle:
+                      handle.write(text)
+              return payload
+
+
+          def replace_version(pattern, text, target, flags=0, force=False):
+              def replacer(match):
+                  current = version_tuple(match.group(2))
+                  goal = version_tuple(target)
+                  if not current or not goal:
+                      return match.group(0)
+                  if current == goal:
+                      return match.group(0)
+                  if not force and current >= goal:
+                      return match.group(0)
+                  return match.group(1) + fmt(goal)
+
+              return re.sub(pattern, replacer, text, flags=flags)
+
+
+          def bump_gradle_wrapper(path, target):
+              file = Path(path)
+              if not file.is_file():
+                  return False
+              text = file.read_text(encoding="utf-8", errors="ignore")
+              goal = version_tuple(target)
+              match = re.search(r"gradle-(\d+\.\d+(?:\.\d+)?)", text)
+              current = version_tuple(match.group(1)) if match else None
+              if not goal or (current and current >= goal):
+                  return False
+              updated = re.sub(
+                  r"gradle-\d+\.\d+(?:\.\d+)?-(all|bin)\.zip",
+                  lambda m: f"gradle-{fmt(goal)}-{m.group(1)}.zip",
+                  text,
+                  count=1,
+              )
+              if updated == text:
+                  updated = re.sub(r"gradle-\d+\.\d+(?:\.\d+)?", f"gradle-{fmt(goal)}", text, count=1)
+              if updated == text:
+                  return False
+              file.write_text(updated, encoding="utf-8")
+              return True
+
+
+          def patch_gradle_files(root, agp=None, kotlin=None, downgrade_agp=False):
+              changed = []
+              root = Path(root)
+              files = [path for path in list(root.glob("android/**/*")) + list(root.glob("*.gradle")) + list(root.glob("*.kts")) if path.is_file()]
+              simple_agp = [
+                  (r"((?:id\s*\(?\s*[\"']com\.android\.(?:application|library)[\"']\s*\)?\s*version\s+[\"']))(\d+\.\d+(?:\.\d+)?)", 0),
+                  (r"((?:com\.android\.tools\.build:gradle:))(\d+\.\d+(?:\.\d+)?)", 0),
+                  (r"(?m)(^[\t ]*agp\s*=\s*[\"'])(\d+\.\d+(?:\.\d+)?)", 0),
+                  (r"(?m)(^[\t ]*androidGradlePlugin\s*=\s*[\"'])(\d+\.\d+(?:\.\d+)?)", 0),
+                  (r"(?m)(^[\t ]*android-gradle-plugin\s*=\s*[\"'])(\d+\.\d+(?:\.\d+)?)", 0),
+              ]
+              simple_kgp = [
+                  (r"((?:id\s*\(?\s*[\"']org\.jetbrains\.kotlin\.(?:android|jvm)[\"']\s*\)?\s*version\s+[\"']))(\d+\.\d+(?:\.\d+)?)", 0),
+                  (r"((?:kotlin-gradle-plugin:))(\d+\.\d+(?:\.\d+)?)", 0),
+                  (r"(?m)(^[\t ]*(?:kotlin|kgp)\s*=\s*[\"'])(\d+\.\d+(?:\.\d+)?)", 0),
+                  (r"((?:ext\.kotlin_version\s*=\s*[\"']))(\d+\.\d+(?:\.\d+)?)", 0),
+                  (r"((?:kotlin_version\s*=\s*[\"']))(\d+\.\d+(?:\.\d+)?)", 0),
+              ]
+              for path in files:
+                  if path.suffix.lower() not in {".gradle", ".kts", ".toml", ".properties"} and "gradle" not in path.name:
+                      continue
+                  original = read_text(path)
+                  updated = original
+                  if agp:
+                      for pattern, flags in simple_agp:
+                          updated = replace_version(pattern, updated, agp, flags, force=downgrade_agp)
+                  if kotlin:
+                      for pattern, flags in simple_kgp:
+                          updated = replace_version(pattern, updated, kotlin, flags)
+                  if updated != original:
+                      path.write_text(updated, encoding="utf-8")
+                      changed.append(str(path.relative_to(root)))
+              return changed
+
+
+          def set_property(text, key, value):
+              pattern = re.compile(rf"(?m)^[ \t]*#?\s*{re.escape(key)}\s*=.*$")
+              line = f"{key}={value}"
+              if pattern.search(text):
+                  return pattern.sub(line, text)
+              if text and not text.endswith("\n"):
+                  text += "\n"
+              return text + line + "\n"
+
+
+          def strip_property(text, key):
+              return re.sub(rf"(?m)^[ \t]*{re.escape(key)}\s*=.*\n?", "", text)
+
+
+          def ensure_namespace(root):
+              root = Path(root)
+              manifest = root / "android/app/src/main/AndroidManifest.xml"
+              package = ""
+              manifest_text = read_text(manifest)
+              match = re.search(r"package=\"([^\"]+)\"", manifest_text)
+              if match:
+                  package = match.group(1)
+              if not package:
+                  return False
+              changed = False
+              for rel in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+                  path = root / rel
+                  if not path.is_file():
+                      continue
+                  text = read_text(path)
+                  if re.search(r"\bnamespace\b", text):
+                      continue
+                  quote = '"' if path.suffix == ".kts" else "'"
+                  repl = f"android {{\n    namespace {quote}{package}{quote}"
+                  updated, count = re.subn(r"android\s*\{", repl, text, count=1)
+                  if count:
+                      path.write_text(updated, encoding="utf-8")
+                      changed = True
+              return changed
+
+
+          def bump_minsdk(root, target):
+              if not target or target <= 1:
+                  return False
+              changed = False
+              root = Path(root)
+              for rel in ("android/app/build.gradle", "android/app/build.gradle.kts"):
+                  path = root / rel
+                  if not path.is_file():
+                      continue
+                  text = read_text(path)
+
+                  def replacer(match):
+                      current = int(match.group(2))
+                      if current >= target:
+                          return match.group(0)
+                      return match.group(1) + str(target)
+
+                  updated = re.sub(r"(minSdk(?:Version)?\s*=\s*)(\d+)\b", replacer, text)
+                  if updated != text:
+                      path.write_text(updated, encoding="utf-8")
+                      changed = True
+              return changed
+
+
+          def ci_gradle_tweaks(root, agp_target):
+              path = Path(root) / "android/gradle.properties"
+              text = read_text(path) if path.is_file() else ""
+              original = text
+              text = strip_property(text, "org.gradle.java.home")
+              text = set_property(text, "org.gradle.daemon", "false")
+              text = set_property(text, "org.gradle.vfs.watch", "false")
+              text = set_property(text, "org.gradle.configuration-cache", "false")
+              if "android.useAndroidX" not in text:
+                  text = set_property(text, "android.useAndroidX", "true")
+              if agp_target and version_tuple(agp_target) and version_tuple(agp_target)[0] >= 9:
+                  text = set_property(text, "android.builtInKotlin", "false")
+                  text = set_property(text, "android.newDsl", "false")
+              if text != original:
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  path.write_text(text, encoding="utf-8")
+                  return True
+              return False
+
+
+          def clean_local_properties(root):
+              path = Path(root) / "android/local.properties"
+              if not path.is_file():
+                  return
+              text = read_text(path)
+              updated = strip_property(strip_property(text, "sdk.dir"), "flutter.sdk")
+              if updated.strip():
+                  path.write_text(updated, encoding="utf-8")
+              else:
+                  path.unlink()
+
+
+          def parse_checker(flutter_root):
+              if not flutter_root:
+                  return {}
+              text = ""
+              for rel in CHECKER_REL:
+                  text = read_text(Path(flutter_root) / rel)
+                  if text:
+                      break
+              if not text:
+                  return {}
+
+              def grab(name):
+                  match = re.search(
+                      rf"{name}[^\n]{{0,80}}?(?:AndroidPlugin)?Version\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)",
+                      text,
+                  )
+                  if not match:
+                      return None
+                  return tuple(int(match.group(i)) for i in range(1, 4))
+
+              java = None
+              java_match = re.search(r"errorJavaVersion[^\n]{0,80}?JavaVersion\.VERSION_(\d+)(?:_(\d+))?", text)
+              if java_match:
+                  java = int(java_match.group(1))
+                  if java == 1 and java_match.group(2):
+                      java = int(java_match.group(2))
+              minsdk = None
+              minsdk_match = re.search(r"errorMinSdkVersion[^\n=]*=\s*(\d+)", text)
+              if minsdk_match:
+                  minsdk = int(minsdk_match.group(1))
+              unsupported = None
+              unsupported_match = re.search(r"firstUnsupportedAGPMajorVersion[^\n=]*=\s*(\d+)", text)
+              if unsupported_match:
+                  unsupported = int(unsupported_match.group(1))
+              return {
+                  "error_gradle": grab("errorGradleVersion"),
+                  "warn_gradle": grab("warnGradleVersion"),
+                  "error_agp": grab("errorAGPVersion"),
+                  "warn_agp": grab("warnAGPVersion"),
+                  "error_kgp": grab("errorKGPVersion"),
+                  "warn_kgp": grab("warnKGPVersion"),
+                  "error_java": java,
+                  "error_minsdk": minsdk,
+                  "max_agp_major": unsupported,
+              }
+
+
+          def apply_sdk_thresholds(attempt, checker, project):
+              """Angka dari SDK yang terpasang menang atas tabel statis."""
+              if not checker:
+                  return attempt
+              line_minor = tuple(attempt.get("minor") or [])
+              synthetic = (
+                  line_minor or (0, 0),
+                  (0, 0),
+                  checker.get("error_gradle") or (0, 0, 0),
+                  checker.get("error_agp") or (0, 0, 0),
+                  checker.get("error_kgp") or (0, 0, 0),
+                  checker.get("warn_gradle") or checker.get("error_gradle") or (0, 0, 0),
+                  checker.get("warn_agp") or checker.get("error_agp") or (0, 0, 0),
+                  checker.get("warn_kgp") or checker.get("error_kgp") or (0, 0, 0),
+                  checker.get("max_agp_major"),
+                  checker.get("error_java") or 17,
+                  checker.get("error_minsdk") or attempt.get("minsdk") or 1,
+              )
+              mode = attempt["mode"]
+              if mode == "native" and not native_ok(synthetic, project):
+                  if align_gradle_target(synthetic, project):
+                      mode = "align"
+                      print("::warning::Tabel statis terlalu optimistis. Mode dinaikkan ke align berdasarkan SDK yang terpasang.")
+                  else:
+                      mode = "patch"
+                      print("::warning::Toolchain project di bawah ambang Flutter yang terpasang. Mode dinaikkan ke patch.")
+              updated = make_attempt(synthetic, attempt["version"], mode, project, attempt.get("skip"))
+              updated["reason"] = attempt.get("reason") or ""
+              updated["minor"] = attempt.get("minor")
+              if checker.get("error_minsdk"):
+                  updated["minsdk"] = checker["error_minsdk"] if mode == "patch" else 0
+              return updated
+
+
+          def backup_tree(root, dest):
+              dest = Path(dest)
+              if dest.exists():
+                  return
+              dest.mkdir(parents=True, exist_ok=True)
+              root = Path(root)
+              android = root / "android"
+              if android.is_dir():
+                  shutil.copytree(android, dest / "android")
+              else:
+                  (dest / "NO_ANDROID").write_text("1", encoding="utf-8")
+              for name in ("pubspec.yaml", "pubspec.lock"):
+                  source = root / name
+                  if source.is_file():
+                      shutil.copy2(source, dest / name)
+
+
+          def restore_tree(root, dest):
+              root = Path(root)
+              dest = Path(dest)
+              android = root / "android"
+              if android.exists():
+                  shutil.rmtree(android)
+              backed = dest / "android"
+              if backed.is_dir():
+                  shutil.copytree(backed, android)
+              for name in ("pubspec.yaml", "pubspec.lock"):
+                  source = dest / name
+                  target = root / name
+                  if source.is_file():
+                      shutil.copy2(source, target)
+
+
+          def locate_java(major):
+              major = str(major)
+              for key, value in os.environ.items():
+                  if key.startswith(f"JAVA_HOME_{major}_") and value and Path(value).is_dir():
+                      return value
+              roots = [Path("/opt/hostedtoolcache"), Path("/usr/lib/jvm")]
+              patterns = [f"Java_Temurin-{major}*", f"temurin-{major}*", f"java-{major}-*", f"temurin-{major}-jdk*"]
+              found = []
+              for root in roots:
+                  if not root.is_dir():
+                      continue
+                  for pattern in patterns:
+                      found.extend(path for path in root.glob(pattern) if path.is_dir())
+              # hostedtoolcache/Java_Temurin-17/17.0.x/x64
+              deep = list(Path("/opt/hostedtoolcache").glob(f"Java_Temurin-{major}/*/x64")) if Path("/opt/hostedtoolcache").is_dir() else []
+              found.extend(deep)
+              found = [path for path in found if (path / "bin/java").is_file() or (path / "x64/bin/java").is_file()]
+              if not found:
+                  return ""
+              found.sort()
+              pick = found[-1]
+              if (pick / "bin/java").is_file():
+                  return str(pick)
+              if (pick / "x64/bin/java").is_file():
+                  return str(pick / "x64")
+              return str(pick)
+
+
+          def run_command(command, root, log, env):
+              print("> " + " ".join(command), flush=True)
+              log.write("> " + " ".join(command) + "\n")
+              log.flush()
+              proc = subprocess.Popen(
+                  command,
+                  cwd=root,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  errors="replace",
+                  env=env,
+              )
+              assert proc.stdout is not None
+              for line in proc.stdout:
+                  print(line, end="", flush=True)
+                  log.write(line)
+                  log.flush()
+              return proc.wait()
+
+
+          def classify_retryable(log_text):
+              if re.search(r"IconData", log_text or "", re.I):
+                  return True
+              if DART_CODE_RE.search(log_text or "") and not TOOLCHAIN_RE.search(log_text or ""):
+                  return False
+              if TOOLCHAIN_RE.search(log_text or ""):
+                  return True
+              return True
+
+
+          def install_ndk_if_needed(log_text, env):
+              match = re.search(r"NDK[^\n]{0,80}?(\d+\.\d+\.\d+)", log_text or "", re.I)
+              if not match:
+                  match = re.search(r"ndk;(\d+\.\d+\.\d+)", log_text or "", re.I)
+              if not match:
+                  return False
+              version = match.group(1)
+              sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME") or ""
+              if not sdk:
+                  return False
+              manager = None
+              for rel in (
+                  "cmdline-tools/latest/bin/sdkmanager",
+                  "cmdline-tools/bin/sdkmanager",
+                  "tools/bin/sdkmanager",
+              ):
+                  candidate = Path(sdk) / rel
+                  if candidate.is_file():
+                      manager = candidate
+                      break
+              if not manager:
+                  return False
+              print(f"Memasang NDK {version}...", flush=True)
+              subprocess.call(["bash", "-lc", f"yes | {manager} --licenses >/dev/null 2>&1 || true"], env=env)
+              code = subprocess.call([str(manager), "--install", f"ndk;{version}"], env=env)
+              return code == 0
+
+
+          def cmd_build(index):
+              payload = json.loads(Path(os.environ["ATTEMPTS_JSON"]).read_text(encoding="utf-8"))
+              attempts = payload["attempts"]
+              if index < 1 or index > len(attempts):
+                  raise SystemExit(f"Percobaan {index} tidak ada.")
+              root = Path(os.environ["PROJECT_DIR"])
+              backup = Path(os.environ["PROJECT_BACKUP"])
+              attempt = attempts[index - 1]
+              log_path = Path(os.environ["BUILD_LOG"])
+              log_path.parent.mkdir(parents=True, exist_ok=True)
+              flutter_root = os.environ.get("FLUTTER_ROOT", "")
+              if not flutter_root or not Path(flutter_root).is_dir():
+                  exe = shutil.which("flutter")
+                  flutter_root = str(Path(exe).resolve().parent.parent) if exe else ""
+              project_now = find_project_files(root)
+              # Baca ambang dari SDK yang benar-benar terpasang, lalu pulihkan tree asli.
+              checker = parse_checker(flutter_root)
+              attempt = apply_sdk_thresholds(attempt, checker, {
+                  "gradle": version_tuple(payload.get("gradle")),
+                  "agp": version_tuple(payload.get("agp")),
+                  "kotlin": version_tuple(payload.get("kotlin")),
+              })
+              restore_tree(root, backup)
+              print(f"===== PERCOBAAN {index}/{len(attempts)} =====", flush=True)
+              print(f"Flutter: {attempt['version']}", flush=True)
+              print(f"Mode: {attempt['mode']}" + (" + skip-validation" if attempt.get("skip") else ""), flush=True)
+              print(f"Alasan: {attempt.get('reason', '')}", flush=True)
+              java_home = locate_java(attempt.get("java") or "17")
+              env = os.environ.copy()
+              if java_home:
+                  env["JAVA_HOME"] = java_home
+                  env["PATH"] = str(Path(java_home) / "bin") + os.pathsep + env.get("PATH", "")
+                  print(f"Java {attempt.get('java')}: {java_home}", flush=True)
+              else:
+                  print(f"::warning::JAVA_HOME untuk Java {attempt.get('java')} tidak ketemu. Pakai Java yang sedang aktif.", flush=True)
+              notes = []
+              if attempt["mode"] in {"align", "patch"}:
+                  wrapper = find_project_files(root).get("wrapper")
+                  if attempt.get("gradle") and wrapper and bump_gradle_wrapper(wrapper, attempt["gradle"]):
+                      notes.append(f"Gradle wrapper -> {attempt['gradle']}")
+                  agp = attempt.get("agp") if attempt["mode"] == "patch" else ""
+                  kotlin = attempt.get("kotlin") or ""
+                  changed = patch_gradle_files(root, agp or None, kotlin or None, downgrade_agp=bool(agp))
+                  if agp:
+                      notes.append(f"AGP -> {agp}")
+                  if kotlin:
+                      notes.append(f"Kotlin -> {kotlin}")
+                  if changed:
+                      notes.append("file: " + ", ".join(changed))
+                  if attempt["mode"] == "patch":
+                      if ensure_namespace(root):
+                          notes.append("namespace ditambahkan dari AndroidManifest")
+                      if bump_minsdk(root, int(attempt.get("minsdk") or 0)):
+                          notes.append(f"minSdk -> {attempt.get('minsdk')}")
+              if ci_gradle_tweaks(root, attempt.get("agp") if attempt["mode"] == "patch" else ""):
+                  notes.append("gradle.properties disesuaikan untuk CI")
+              clean_local_properties(root)
+              for note in notes:
+                  print(f"  - {note}", flush=True)
+              extra = []
+              raw_args = os.environ.get("BUILD_ARGS", "")
+              if raw_args.strip():
+                  import shlex
+                  try:
+                      extra = shlex.split(raw_args, posix=True)
+                  except ValueError as exc:
+                      raise SystemExit(f"BUILD_ARGS tidak valid: {exc}")
+              build_type = os.environ.get("BUILD_TYPE", "release").lower()
+              if build_type not in {"debug", "release"}:
+                  raise SystemExit("BUILD_TYPE harus debug atau release")
+              if attempt.get("skip") and "--android-skip-build-dependency-validation" not in extra:
+                  extra.append("--android-skip-build-dependency-validation")
+              retryable = True
+              code = 1
+              try:
+                  with log_path.open("w", encoding="utf-8") as log:
+                      if not (root / "android").is_dir():
+                          print("Folder android/ tidak ada; membuat platform Android...", flush=True)
+                          if run_command(["flutter", "create", ".", "--platforms=android"], root, log, env) != 0:
+                              raise SystemExit("flutter create gagal")
+                      if run_command(["flutter", "pub", "get"], root, log, env) != 0:
+                          raise SystemExit("flutter pub get gagal")
+                      command = ["flutter", "build", "apk", "--" + build_type, *extra]
+                      code = run_command(command, root, log, env)
+                      if code != 0:
+                          body = log_path.read_text(encoding="utf-8", errors="ignore")
+                          if install_ndk_if_needed(body, env):
+                              print("NDK terpasang. Mengulang build sekali pada percobaan yang sama...", flush=True)
+                              code = run_command(command, root, log, env)
+                      if code == 0:
+                          retryable = False
+                      else:
+                          body = log_path.read_text(encoding="utf-8", errors="ignore")
+                          retryable = classify_retryable(body)
+                          if (
+                              not retryable
+                              and index < len(attempts)
+                              and version_tuple(attempts[index]["version"])
+                              and version_tuple(attempt["version"])
+                              and version_tuple(attempts[index]["version"])[:2] > version_tuple(attempt["version"])[:2]
+                          ):
+                              retryable = True
+                              print(
+                                  "::warning::Error di kode Dart, tetapi cadangan berikutnya Flutter yang lebih baru. Tetap dilanjut.",
+                                  flush=True,
+                              )
+                          if index < len(attempts) and retryable:
+                              nxt = attempts[index]
+                              print(
+                                  f"::warning::Percobaan {index} gagal. Lanjut cadangan percobaan {index + 1}: "
+                                  f"Flutter {nxt['version']} ({nxt['mode']}).",
+                                  flush=True,
+                              )
+                          elif index >= len(attempts):
+                              print(f"::warning::Percobaan {index} gagal dan ini percobaan terakhir.", flush=True)
+                          else:
+                              print(
+                                  f"::warning::Percobaan {index} gagal karena error kode, bukan toolchain. Cadangan tidak dijalankan.",
+                                  flush=True,
+                              )
+              finally:
+                  github_output = os.environ.get("GITHUB_OUTPUT")
+                  if github_output:
+                      with open(github_output, "a", encoding="utf-8") as handle:
+                          handle.write(f"retryable={'true' if retryable else 'false'}\n")
+                          handle.write(f"flutter={attempt['version']}\n")
+                          handle.write(f"mode={attempt['mode']}\n")
+              if code != 0:
+                  raise SystemExit(code)
+
+
+          def find_pubspec_root(base):
+              base = Path(base).resolve()
+              matches = []
+              ignored = {".git", ".dart_tool", ".fvm", "build", "node_modules", ".gradle"}
+              for current, dirs, files in os.walk(base):
+                  dirs[:] = [d for d in dirs if d not in ignored and not d.startswith(".")]
+                  lowered = {name.lower() for name in files}
+                  if "pubspec.yaml" in lowered:
+                      matches.append(Path(current))
+              if not matches:
+                  raise SystemExit("pubspec.yaml tidak ditemukan. ZIP harus berisi project Flutter, bukan source bot.")
+              def score(path):
+                  value = 0
+                  if (path / "android").is_dir():
+                      value += 100
+                  if (path / "lib").is_dir():
+                      value += 40
+                  if (path / "android/gradle/wrapper/gradle-wrapper.properties").is_file():
+                      value += 20
+                  parts = set(path.parts)
+                  if "example" in parts or "examples" in parts:
+                      value -= 80
+                  return (-value, len(path.parts), len(str(path)))
+              matches.sort(key=score)
+              return str(matches[0])
+
+
+          def selftest():
+              releases = [
+                  {"channel": "stable", "version": "3.50.3"},
+                  {"channel": "stable", "version": "3.47.9"},
+                  {"channel": "stable", "version": "3.44.9"},
+                  {"channel": "stable", "version": "3.41.6"},
+                  {"channel": "stable", "version": "3.38.5"},
+                  {"channel": "stable", "version": "3.35.4"},
+                  {"channel": "stable", "version": "3.32.8"},
+              ]
+              project = {"gradle": (8, 12, 0), "agp": (8, 7, 0), "kotlin": (2, 1, 0)}
+              attempts = plan_attempts(project, None, None, None, None, False, "", releases, "stable")
+              assert attempts[0]["version"] == "3.44.9", attempts[0]
+              assert attempts[0]["mode"] == "native", attempts[0]
+              assert any(item["version"] == "3.50.3" and item["mode"] == "patch" for item in attempts), attempts
+              assert len(attempts) >= 2
+
+              project_agp = {"gradle": (8, 12, 0), "agp": (8, 11, 1), "kotlin": (2, 2, 20)}
+              attempts = plan_attempts(project_agp, None, None, None, None, False, "", releases, "stable")
+              assert attempts[0]["mode"] == "align", attempts[0]
+              assert attempts[0]["version"].startswith("3.47"), attempts[0]
+              assert version_tuple(attempts[0]["gradle"]) >= (8, 13, 0), attempts[0]
+
+              forced = plan_attempts(project, None, None, None, None, False, "3.50.3", releases, "stable")
+              assert forced[0]["version"] == "3.50.3"
+              assert forced[0]["mode"] == "patch", forced[0]
+              assert version_tuple(forced[0]["gradle"]) >= (9, 5, 0), forced[0]
+              assert version_tuple(forced[0]["agp"]) >= (9, 1, 1), forced[0]
+              assert len(forced) >= 2
+
+              dart314 = plan_attempts(project, (3, 14), (4, 0), None, None, False, "", releases, "stable")
+              assert dart314[0]["version"].startswith("3.50")
+              assert dart314[0]["mode"] == "patch"
+
+              fa = plan_attempts(project, None, None, None, None, True, "", releases, "stable")
+              assert all(tuple(item["minor"]) < (3, 44) for item in fa), fa
+              assert fa[0]["version"].startswith("3.41")
+
+              log = "Error: Your project's Gradle version (8.12.0) is lower than Flutter's minimum supported version of 9.3.1."
+              assert classify_retryable(log) is True
+              assert classify_retryable("lib/main.dart:10:5: Error: The method 'foo' isn't defined for the type 'Bar'.") is False
+
+              import tempfile
+              with tempfile.TemporaryDirectory() as tmp:
+                  root = Path(tmp)
+                  android = root / "android/gradle/wrapper"
+                  android.mkdir(parents=True)
+                  (android / "gradle-wrapper.properties").write_text(
+                      "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12.0-all.zip\n",
+                      encoding="utf-8",
+                  )
+                  settings = root / "android/settings.gradle.kts"
+                  settings.write_text(
+                      'plugins {\n'
+                      '    id("com.android.application") version "8.7.0" apply false\n'
+                      '    id("org.jetbrains.kotlin.android") version "1.9.22" apply false\n'
+                      '}\n',
+                      encoding="utf-8",
+                  )
+                  app = root / "android/app"
+                  app.mkdir()
+                  (app / "build.gradle.kts").write_text(
+                      'android {\n    compileSdk = 34\n    defaultConfig {\n        minSdk = 21\n    }\n}\n',
+                      encoding="utf-8",
+                  )
+                  (app / "src/main").mkdir(parents=True)
+                  (app / "src/main/AndroidManifest.xml").write_text('<manifest package="com.example.app"></manifest>\n', encoding="utf-8")
+                  assert bump_gradle_wrapper(android / "gradle-wrapper.properties", "9.5.0")
+                  assert "gradle-9.5.0-all.zip" in (android / "gradle-wrapper.properties").read_text()
+                  patch_gradle_files(root, "9.3.1", "2.4.20")
+                  settings_text = settings.read_text()
+                  assert 'version "9.3.1"' in settings_text, settings_text
+                  assert 'version "2.4.20"' in settings_text, settings_text
+                  assert ensure_namespace(root)
+                  assert "namespace" in (app / "build.gradle.kts").read_text()
+                  assert bump_minsdk(root, 23)
+                  assert "minSdk = 23" in (app / "build.gradle.kts").read_text()
+                  found = find_project_files(root)
+                  assert found["gradle"] == (9, 5, 0), found
+                  assert found["agp"] == (9, 3, 1), found
+                  assert found["kotlin"] == (2, 4, 20), found
+              checker = parse_checker_text(
+                  "val errorGradleVersion: Version = Version(9, 3, 1)\n"
+                  "val warnGradleVersion: Version = Version(9, 5, 0)\n"
+                  "val errorAGPVersion: AndroidPluginVersion = AndroidPluginVersion(9, 1, 1)\n"
+                  "val warnAGPVersion: AndroidPluginVersion = AndroidPluginVersion(9, 3, 1)\n"
+                  "val errorKGPVersion: Version = Version(2, 4, 10)\n"
+                  "val errorJavaVersion: JavaVersion = JavaVersion.VERSION_17\n"
+                  "internal val errorMinSdkVersion: Int = 23\n"
+                  "internal val firstUnsupportedAGPMajorVersion: Int = 10\n"
+              )
+              assert checker["error_gradle"] == (9, 3, 1)
+              assert checker["max_agp_major"] == 10
+              print("selftest ok")
+
+
+          def parse_checker_text(text):
+              # helper used by selftest; parse_checker reads files, so duplicate the regex via a temp path
+              import tempfile
+              with tempfile.TemporaryDirectory() as tmp:
+                  path = Path(tmp) / "packages/flutter_tools/gradle/src/main/kotlin"
+                  path.mkdir(parents=True)
+                  (path / "DependencyVersionChecker.kt").write_text(text, encoding="utf-8")
+                  return parse_checker(tmp)
+
+
+          def main():
+              if len(sys.argv) < 2:
+                  raise SystemExit("pakai: plan | build <n> | backup | find-root <dir> | selftest")
+              command = sys.argv[1]
+              if command == "selftest":
+                  selftest()
+              elif command == "plan":
+                  cmd_plan(os.environ["PROJECT_DIR"])
+              elif command == "build":
+                  cmd_build(int(sys.argv[2]))
+              elif command == "backup":
+                  backup_tree(os.environ["PROJECT_DIR"], os.environ["PROJECT_BACKUP"])
+                  print(f"Backup toolchain: {os.environ['PROJECT_BACKUP']}")
+              elif command == "find-root":
+                  print(find_pubspec_root(sys.argv[2]))
+              else:
+                  raise SystemExit(f"perintah tidak dikenal: {command}")
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except SystemExit as exc:
+                  code = exc.code
+                  if code not in (0, None) and os.environ.get("GITHUB_OUTPUT") and len(sys.argv) > 1 and sys.argv[1] == "build":
+                      # Pastikan retryable tertulis kalau langkah gagal di tengah jalan.
+                      path = os.environ["GITHUB_OUTPUT"]
+                      existing = ""
+                      try:
+                          existing = Path(path).read_text(encoding="utf-8")
+                      except OSError:
+                          existing = ""
+                      if "retryable=" not in existing.split("build")[-1]:
+                          with open(path, "a", encoding="utf-8") as handle:
+                              handle.write("retryable=true\n")
+                  raise
+          FLUTTER_CI_PY
+          python3 -m py_compile "$RUNNER_TEMP/flutter_ci.py"
+
+      - name: Download dan ekstrak project ZIP
+        id: project
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/project-download" "$RUNNER_TEMP/project-src"
+
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.zip' \
+            --dir "$RUNNER_TEMP/project-download"
+
+          ZIP_FILE="$(find "$RUNNER_TEMP/project-download" -maxdepth 1 -type f -iname '*.zip' -print -quit)"
+          if [[ -z "$ZIP_FILE" ]]; then
+            echo "::error::ZIP project tidak ditemukan pada GitHub Release tag: $TAG"
+            exit 1
+          fi
+
+          python3 - "$ZIP_FILE" "$RUNNER_TEMP/project-src" <<'PY'
+          import os, sys, zipfile
+          archive, destination = sys.argv[1], os.path.realpath(sys.argv[2])
+          with zipfile.ZipFile(archive) as zf:
+              for item in zf.infolist():
+                  target = os.path.realpath(os.path.join(destination, item.filename))
+                  if target != destination and not target.startswith(destination + os.sep):
+                      raise SystemExit(f"Entri ZIP tidak aman: {item.filename}")
+              zf.extractall(destination)
+          PY
+
+          PROJECT_DIR="$(python3 "$RUNNER_TEMP/flutter_ci.py" find-root "$RUNNER_TEMP/project-src")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project Flutter ditemukan: $PROJECT_DIR"
+
+      - name: Backup project sebelum percobaan
+        shell: bash
+        env:
+          PROJECT_BACKUP: ${{ runner.temp }}/project-pristine
+        run: python3 "$RUNNER_TEMP/flutter_ci.py" backup
+
+      - name: Rencanakan Flutter dan toolchain
+        id: plan
+        shell: bash
+        env:
+          FORCE_FLUTTER: ${{ inputs.flutter_version }}
+          FORCE_JAVA: ${{ inputs.java_version }}
+          ATTEMPTS_JSON: ${{ runner.temp }}/attempts.json
+        run: python3 "$RUNNER_TEMP/flutter_ci.py" plan
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+            11
+            8
+
+      - name: Terima lisensi Android SDK
+        shell: bash
+        run: |
+          set +e
+          if command -v sdkmanager >/dev/null 2>&1; then
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Flutter setup (percobaan 1)
+        if: steps.plan.outputs.flutter1 != ''
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ inputs.channel }}
+          flutter-version: ${{ steps.plan.outputs.flutter1 }}
+          cache: true
+
+      - name: Build (percobaan 1)
+        id: build1
+        if: steps.plan.outputs.flutter1 != ''
+        continue-on-error: true
+        env:
+          ATTEMPTS_JSON: ${{ runner.temp }}/attempts.json
+          PROJECT_BACKUP: ${{ runner.temp }}/project-pristine
+          BUILD_LOG: ${{ runner.temp }}/flutter-build-1.log
+        shell: bash
+        run: python3 "$RUNNER_TEMP/flutter_ci.py" build 1
+
+      - name: Flutter setup (percobaan 2)
+        if: steps.build1.outcome == 'failure' && steps.build1.outputs.retryable == 'true' && steps.plan.outputs.flutter2 != ''
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ inputs.channel }}
+          flutter-version: ${{ steps.plan.outputs.flutter2 }}
+          cache: true
+
+      - name: Build (percobaan 2)
+        id: build2
+        if: steps.build1.outcome == 'failure' && steps.build1.outputs.retryable == 'true' && steps.plan.outputs.flutter2 != ''
+        continue-on-error: true
+        env:
+          ATTEMPTS_JSON: ${{ runner.temp }}/attempts.json
+          PROJECT_BACKUP: ${{ runner.temp }}/project-pristine
+          BUILD_LOG: ${{ runner.temp }}/flutter-build-2.log
+        shell: bash
+        run: python3 "$RUNNER_TEMP/flutter_ci.py" build 2
+
+      - name: Flutter setup (percobaan 3)
+        if: steps.build2.outcome == 'failure' && steps.build2.outputs.retryable == 'true' && steps.plan.outputs.flutter3 != ''
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ inputs.channel }}
+          flutter-version: ${{ steps.plan.outputs.flutter3 }}
+          cache: true
+
+      - name: Build (percobaan 3)
+        id: build3
+        if: steps.build2.outcome == 'failure' && steps.build2.outputs.retryable == 'true' && steps.plan.outputs.flutter3 != ''
+        continue-on-error: true
+        env:
+          ATTEMPTS_JSON: ${{ runner.temp }}/attempts.json
+          PROJECT_BACKUP: ${{ runner.temp }}/project-pristine
+          BUILD_LOG: ${{ runner.temp }}/flutter-build-3.log
+        shell: bash
+        run: python3 "$RUNNER_TEMP/flutter_ci.py" build 3
+
+      - name: Flutter setup (percobaan 4)
+        if: steps.build3.outcome == 'failure' && steps.build3.outputs.retryable == 'true' && steps.plan.outputs.flutter4 != ''
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ inputs.channel }}
+          flutter-version: ${{ steps.plan.outputs.flutter4 }}
+          cache: true
+
+      - name: Build (percobaan 4)
+        id: build4
+        if: steps.build3.outcome == 'failure' && steps.build3.outputs.retryable == 'true' && steps.plan.outputs.flutter4 != ''
+        continue-on-error: true
+        env:
+          ATTEMPTS_JSON: ${{ runner.temp }}/attempts.json
+          PROJECT_BACKUP: ${{ runner.temp }}/project-pristine
+          BUILD_LOG: ${{ runner.temp }}/flutter-build-4.log
+        shell: bash
+        run: python3 "$RUNNER_TEMP/flutter_ci.py" build 4
+
+      - name: Tandai build gagal
+        if: always() && steps.build1.outcome != 'success' && steps.build2.outcome != 'success' && steps.build3.outcome != 'success' && steps.build4.outcome != 'success'
+        shell: bash
+        run: |
+          echo "::error::Semua percobaan yang dijalankan gagal. Ini bukan berhenti di percobaan 1 tanpa cadangan — cadangan toolchain (Flutter/Gradle/AGP/Kotlin/Java) sudah dicoba kalau errornya bukan error kode Dart. Lihat log tiap 'Build (percobaan N)' dan artifact flutter-build-logs."
+          exit 1
+
+      - name: Upload APK hasil build
+        if: always() && (steps.build1.outcome == 'success' || steps.build2.outcome == 'success' || steps.build3.outcome == 'success' || steps.build4.outcome == 'success')
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-hasil
+          path: |
+            ${{ steps.project.outputs.project_dir }}/build/app/outputs/flutter-apk/*.apk
+            ${{ steps.project.outputs.project_dir }}/build/app/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload log ketika gagal
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-build-logs
+          path: ${{ runner.temp }}/flutter-build-*.log
+          if-no-files-found: warn
+          retention-days: 3
